@@ -1,0 +1,168 @@
+import math
+import pandas as pd
+import torch
+import torch.nn as nn
+from torch.utils.data import Dataset, DataLoader
+from transformers import GPT2Tokenizer
+
+CSV_PATH = "IMDB Dataset.csv"
+MAX_LEN = 128
+BATCH_SIZE = 8
+EPOCHS = 5
+LR = 3e-4
+EMBED_DIM = 256
+HEADS = 8
+LAYERS = 4
+FF_DIM = 1024
+
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+print("Using:", device)
+
+df = pd.read_csv(CSV_PATH)
+texts = df["review"].astype(str).tolist()
+
+tokenizer = GPT2Tokenizer.from_pretrained("gpt2")
+tokenizer.pad_token = tokenizer.eos_token
+
+enc = tokenizer(
+    texts,
+    truncation=True,
+    padding="max_length",
+    max_length=MAX_LEN,
+    return_tensors="pt"
+)
+
+class IMDBDataset(Dataset):
+    def __init__(self, ids):
+        self.ids = ids
+    def __len__(self):
+        return len(self.ids)
+    def __getitem__(self, idx):
+        x = self.ids[idx]
+        return x, x.clone()
+
+dataset = IMDBDataset(enc["input_ids"])
+loader = DataLoader(dataset, batch_size=BATCH_SIZE, shuffle=True)
+
+class MultiHeadSelfAttention(nn.Module):
+    def __init__(self, d_model, heads):
+        super().__init__()
+        self.heads = heads
+        self.dk = d_model // heads
+        self.q = nn.Linear(d_model, d_model)
+        self.k = nn.Linear(d_model, d_model)
+        self.v = nn.Linear(d_model, d_model)
+        self.o = nn.Linear(d_model, d_model)
+
+    def forward(self, x):
+        B,T,C = x.shape
+        q = self.q(x).view(B,T,self.heads,self.dk).transpose(1,2)
+        k = self.k(x).view(B,T,self.heads,self.dk).transpose(1,2)
+        v = self.v(x).view(B,T,self.heads,self.dk).transpose(1,2)
+
+        scores = (q @ k.transpose(-2,-1)) / math.sqrt(self.dk)
+        mask = torch.triu(torch.ones(T,T,device=x.device), diagonal=1).bool()
+        scores = scores.masked_fill(mask, -1e9)
+        attn = torch.softmax(scores, dim=-1)
+        out = attn @ v
+        out = out.transpose(1,2).contiguous().view(B,T,C)
+        return self.o(out)
+
+class FeedForward(nn.Module):
+    def __init__(self,d_model,ff):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(d_model,ff),
+            nn.GELU(),
+            nn.Linear(ff,d_model)
+        )
+    def forward(self,x):
+        return self.net(x)
+
+class Block(nn.Module):
+    def __init__(self,d_model,heads,ff):
+        super().__init__()
+        self.ln1=nn.LayerNorm(d_model)
+        self.attn=MultiHeadSelfAttention(d_model,heads)
+        self.ln2=nn.LayerNorm(d_model)
+        self.ff=FeedForward(d_model,ff)
+    def forward(self,x):
+        x=x+self.attn(self.ln1(x))
+        x=x+self.ff(self.ln2(x))
+        return x
+
+class GPT(nn.Module):
+    def __init__(self,vocab,max_len,d_model,heads,layers,ff):
+        super().__init__()
+        self.tok=nn.Embedding(vocab,d_model)
+        self.pos=nn.Embedding(max_len,d_model)
+        self.blocks=nn.Sequential(*[
+            Block(d_model,heads,ff) for _ in range(layers)
+        ])
+        self.ln=nn.LayerNorm(d_model)
+        self.fc=nn.Linear(d_model,vocab)
+
+    def forward(self,ids):
+        B,T=ids.shape
+        pos=torch.arange(T,device=ids.device).unsqueeze(0)
+        x=self.tok(ids)+self.pos(pos)
+        x=self.blocks(x)
+        x=self.ln(x)
+        return self.fc(x)
+
+model = GPT(
+    tokenizer.vocab_size,
+    MAX_LEN,
+    EMBED_DIM,
+    HEADS,
+    LAYERS,
+    FF_DIM
+).to(device)
+
+criterion = nn.CrossEntropyLoss(ignore_index=tokenizer.pad_token_id)
+optimizer = torch.optim.AdamW(model.parameters(), lr=LR)
+
+print("Training...")
+
+for epoch in range(EPOCHS):
+    model.train()
+    total = 0.0
+    for ids, labels in loader:
+        ids = ids.to(device)
+        labels = labels.to(device)
+
+        logits = model(ids)
+        loss = criterion(
+            logits.view(-1, tokenizer.vocab_size),
+            labels.view(-1)
+        )
+
+        optimizer.zero_grad()
+        loss.backward()
+        optimizer.step()
+
+        total += loss.item()
+
+    print(f"Epoch {epoch+1}: {total/len(loader):.4f}")
+
+torch.save(model.state_dict(), "gpt_imdb.pth")
+print("Model saved as gpt_imdb.pth")
+
+def generate(prompt, max_new_tokens=40):
+    model.eval()
+    ids = tokenizer.encode(prompt, return_tensors="pt").to(device)
+
+    with torch.no_grad():
+        for _ in range(max_new_tokens):
+            ids = ids[:, -MAX_LEN:]
+            logits = model(ids)
+            next_token = torch.argmax(logits[:, -1, :], dim=-1).unsqueeze(0)
+            ids = torch.cat([ids, next_token], dim=1)
+
+    return tokenizer.decode(ids[0], skip_special_tokens=True)
+
+while True:
+    text = input("\nEnter prompt (exit to quit): ")
+    if text.lower() == "exit":
+        break
+    print(generate(text))
