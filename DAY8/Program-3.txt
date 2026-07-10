@@ -1,0 +1,20 @@
+import google.generativeai as genai
+import requests
+from PIL import Image
+from io import BytesIO
+
+model = genai.GenerativeModel('gemini-2.5-flash')
+
+# Load two images
+urls = [
+    'https://images.unsplash.com/photo-1454789548928-9efd52dc4031?w=600',  # Space
+    'https://images.unsplash.com/photo-1518531933037-91b2f5f229cc?w=600',  # Nature
+]
+images = [Image.open(BytesIO(requests.get(u).content)) for u in urls]
+
+# Compare both images in a single Gemini call
+response = model.generate_content([
+    'Compare these two images. What are the key differences in subject matter, mood, and colour palette?',
+    images[0], images[1]
+])
+print(response.text)

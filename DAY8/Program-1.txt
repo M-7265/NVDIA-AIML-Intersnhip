@@ -1,0 +1,37 @@
+import google.generativeai as genai
+import requests
+from PIL import Image
+from io import BytesIO
+from IPython.display import display
+import os
+from dotenv import load_dotenv
+
+# Load environment variables from .env file
+load_dotenv()
+
+# Configure the API key
+try:
+    from google.colab import userdata
+    GEMINI_API_KEY = userdata.get('GEMINI_API_KEY')
+except ImportError:
+    GEMINI_API_KEY = os.environ.get('GEMINI_API_KEY')
+
+# Fallback to hardcoded key if not found in environment
+if not GEMINI_API_KEY:
+    GEMINI_API_KEY = 'GEMINI_API_KEY'
+
+genai.configure(api_key=GEMINI_API_KEY)
+os.environ['GOOGLE_API_KEY'] = GEMINI_API_KEY
+
+model = genai.GenerativeModel('gemini-2.5-flash')
+
+# Load image from URL
+image_url = 'https://images.unsplash.com/photo-1597431783670-205a592f954e?w=800'
+img_bytes = requests.get(image_url).content
+image = Image.open(BytesIO(img_bytes))
+display(image)
+
+# Ask Gemini to describe it
+response = model.generate_content(['What is in this image? Describe in detail.', image])
+print('\nImage Description:')
+print(response.text)
